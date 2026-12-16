@@ -1,0 +1,258 @@
+---
+name: Sync upstream and publish
+
+# yamllint disable-line rule:truthy
+on:
+  schedule:
+    # Every 6 hours (offset from the top of the hour to dodge queue spikes)
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream tag to build (empty = latest release)"
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+    paths:
+      - "overlay/**"
+      - "scripts/**"
+      - ".github/workflows/update.yaml"
+
+concurrency:
+  group: sync-and-publish
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  UPSTREAM_REPO: hassio-addons/app-tailscale
+  UPSTREAM_ADDON_DIR: tailscale
+  ADDON_DIR: tailscale
+
+jobs:
+  prepare:
+    name: Merge upstream with overlay
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.build.outputs.changed }}
+      version: ${{ steps.build.outputs.version }}
+      upstream_tag: ${{ steps.upstream.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find upstream release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          tag="${REQUESTED_TAG}"
+          if [[ -z "${tag}" ]]; then
+            tag=$(gh release view --repo "${UPSTREAM_REPO}" --json tagName --jq .tagName)
+          fi
+          if [[ ! "${tag}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream tag '${tag}'"
+            exit 1
+          fi
+          echo "Upstream release: ${tag}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check out upstream ${{ steps.upstream.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ steps.upstream.outputs.tag }}
+          path: .upstream
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build add-on folder
+        id: build
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          pip install --quiet "ruamel.yaml>=0.18,<0.20"
+          python scripts/build-addon.py \
+            --upstream ".upstream/${UPSTREAM_ADDON_DIR}" \
+            --upstream-version "${UPSTREAM_TAG#v}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --out "${ADDON_DIR}"
+
+      - name: Show changes
+        if: steps.build.outputs.changed == 'true'
+        run: git status --short && git --no-pager diff --stat
+
+      # tar keeps the executable bits that upload-artifact would drop
+      - name: Pack add-on folder
+        if: steps.build.outputs.changed == 'true'
+        run: tar -cf addon.tar "${ADDON_DIR}" repository.yaml
+
+      - uses: actions/upload-artifact@v4
+        if: steps.build.outputs.changed == 'true'
+        with:
+          name: addon
+          path: addon.tar
+          retention-days: 7
+
+  build:
+    name: Build image (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: addon
+
+      - name: Unpack add-on folder
+        run: tar -xf addon.tar
+
+      - name: Work out image name and base image
+        id: meta
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          image_template=$(sed -n 's/^image: *//p' "${ADDON_DIR}/config.yaml" | tr -d '"')
+          build_from=$(sed -n "s/^  ${ARCH}: *//p" "${ADDON_DIR}/build.yaml" | tr -d '"')
+          name=$(sed -n 's/^name: *//p' "${ADDON_DIR}/config.yaml" | tr -d '"')
+          description=$(sed -n 's/^description: *//p' "${ADDON_DIR}/config.yaml" | tr -d '"')
+          if [[ -z "${image_template}" || -z "${build_from}" ]]; then
+            echo "::error::Could not read image or build_from for ${ARCH}"
+            exit 1
+          fi
+          {
+            echo "image=${image_template//\{arch\}/${ARCH}}"
+            echo "build_from=${build_from}"
+            echo "name=${name}"
+            echo "description=${description}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Log in to GitHub Container Registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "${TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Build and push ${{ steps.meta.outputs.image }}:${{ needs.prepare.outputs.version }}
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_FROM: ${{ steps.meta.outputs.build_from }}
+          BUILD_NAME: ${{ steps.meta.outputs.name }}
+          BUILD_DESCRIPTION: ${{ steps.meta.outputs.description }}
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker buildx build "${ADDON_DIR}" \
+            --platform "${PLATFORM}" \
+            --provenance=false \
+            --build-arg "BUILD_FROM=${BUILD_FROM}" \
+            --build-arg "BUILD_ARCH=${ARCH}" \
+            --build-arg "BUILD_VERSION=${VERSION}" \
+            --build-arg "BUILD_DATE=$(date --rfc-3339=seconds --utc)" \
+            --build-arg "BUILD_REF=${GITHUB_SHA}" \
+            --build-arg "BUILD_REPOSITORY=${GITHUB_REPOSITORY}" \
+            --build-arg "BUILD_NAME=${BUILD_NAME}" \
+            --build-arg "BUILD_DESCRIPTION=${BUILD_DESCRIPTION}" \
+            --tag "${IMAGE}:${VERSION}" \
+            --load
+
+          # Smoke test before anything is published
+          docker run --rm --entrypoint /bin/bash "${IMAGE}:${VERSION}" -c '
+            set -e
+            /opt/tailscale version
+            test -x /etc/s6-overlay/s6-rc.d/tls-export/run
+            test -x /etc/s6-overlay/scripts/stage2_hook_tls.sh
+            bash -n /etc/s6-overlay/s6-rc.d/tls-export/run
+            bash -n /etc/s6-overlay/scripts/stage2_hook_tls.sh
+            test "${S6_STAGE2_HOOK}" = /etc/s6-overlay/scripts/stage2_hook_tls.sh
+          '
+
+          docker push "${IMAGE}:${VERSION}"
+
+  publish:
+    name: Publish version ${{ needs.prepare.outputs.version }}
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: addon
+          path: ${{ runner.temp }}
+
+      - name: Commit, push and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          UPSTREAM_TAG: ${{ needs.prepare.outputs.upstream_tag }}
+        run: |
+          rm -rf "${ADDON_DIR}"
+          tar -xf "${RUNNER_TEMP}/addon.tar"
+          git add -A "${ADDON_DIR}" repository.yaml
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Release ${VERSION} (upstream ${UPSTREAM_TAG})"
+          for attempt in 1 2 3; do
+            git push origin HEAD:main && break
+            git pull --rebase origin main
+          done
+          gh release create "v${VERSION}" \
+            --target main \
+            --title "v${VERSION}" \
+            --notes "Built from upstream [${UPSTREAM_TAG}](https://github.com/${UPSTREAM_REPO}/releases/tag/${UPSTREAM_TAG}) plus the TLS export overlay."
+
+  report-failure:
+    name: Open an issue on failure
+    needs:
+      - prepare
+      - build
+      - publish
+    if: failure()
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Upstream sync failed"
+          number=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open \
+            --search "\"${title}\" in:title" --json number --jq '.[0].number // empty')
+          if [[ -n "${number}" ]]; then
+            gh issue comment "${number}" --repo "${GITHUB_REPOSITORY}" --body "Failed again: ${RUN_URL}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${title}" \
+              --body "The sync/publish workflow failed: ${RUN_URL}. Nothing was published, so Home Assistant keeps the last working version. Usually this means upstream changed something the overlay depends on; the log says what."
+          fi
