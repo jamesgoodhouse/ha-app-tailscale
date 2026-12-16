@@ -1,0 +1,116 @@
+#!/command/with-contenv bashio
+# shellcheck shell=bash
+# ==============================================================================
+# Tailscale (TLS export) fork
+# Copies this node's tailnet TLS certificate (*.ts.net) into /ssl and keeps it
+# renewed. A failure here never stops the app: remote access stays up.
+# ==============================================================================
+
+readonly CHECK_INTERVAL=43200   # 12h between checks once a certificate is in place
+readonly RETRY_INTERVAL=60      # 1m between attempts while it is failing
+
+declare cert_path key_path
+cert_path="/ssl/$(bashio::config 'tls_cert_file')"
+key_path="/ssl/$(bashio::config 'tls_key_file')"
+readonly cert_path key_path
+
+declare failures=0
+
+# Returns 0 when the files in /ssl are already current, 10 when they were
+# written or replaced, anything else on failure.
+export_certificate() {
+  local dns_name tmp_dir output
+
+  if ! /opt/tailscale status --self=true --peers=false --json 2>/dev/null \
+    | jq -rce '.Self.CapMap | has("https")' > /dev/null
+  then
+    bashio::log.warning \
+      "Tailscale's HTTPS certificates are not enabled for this tailnet (or this node is not logged in yet)." \
+      "Enable MagicDNS and HTTPS Certificates on the DNS page of the Tailscale admin console."
+    return 1
+  fi
+
+  dns_name=$(/opt/tailscale status --json --peers=false 2>/dev/null | jq -rcM '.Self.DNSName // empty')
+  dns_name="${dns_name%.}"
+  if bashio::var.is_empty "${dns_name}"; then
+    bashio::log.warning "Could not determine this node's MagicDNS name yet"
+    return 1
+  fi
+
+  # Write to a temporary folder inside /ssl so the final move is atomic
+  tmp_dir=$(mktemp -d /ssl/.tailscale-tls.XXXXXX) || return 1
+
+  if ! output=$(/opt/tailscale cert \
+    --cert-file "${tmp_dir}/cert.pem" \
+    --key-file "${tmp_dir}/key.pem" \
+    "${dns_name}" 2>&1)
+  then
+    bashio::log.warning "tailscale cert failed for ${dns_name}: ${output}"
+    rm -rf "${tmp_dir}"
+    return 1
+  fi
+
+  if cmp -s "${tmp_dir}/cert.pem" "${cert_path}" \
+    && cmp -s "${tmp_dir}/key.pem" "${key_path}"
+  then
+    rm -rf "${tmp_dir}"
+    return 0
+  fi
+
+  chmod 0644 "${tmp_dir}/cert.pem"
+  chmod 0600 "${tmp_dir}/key.pem"
+  mv -f "${tmp_dir}/key.pem" "${key_path}"
+  mv -f "${tmp_dir}/cert.pem" "${cert_path}"
+  rm -rf "${tmp_dir}"
+
+  bashio::log.info "Exported TLS certificate for ${dns_name} to ${cert_path} and ${key_path}"
+  local expiry
+  if command -v openssl > /dev/null \
+    && expiry=$(openssl x509 -noout -enddate -in "${cert_path}" 2>/dev/null)
+  then
+    bashio::log.info "Certificate ${expiry}"
+  fi
+  return 10
+}
+
+restart_consumers() {
+  local slug
+  for slug in $(bashio::config 'tls_restart'); do
+    if bashio::var.equals "${slug}" 'homeassistant'; then
+      bashio::log.info "Restarting Home Assistant Core to load the new certificate"
+      bashio::api.supervisor POST "/core/restart" \
+        || bashio::log.warning "Could not restart Home Assistant Core"
+    else
+      bashio::log.info "Restarting app ${slug} to load the new certificate"
+      bashio::api.supervisor POST "/addons/${slug}/restart" \
+        || bashio::log.warning "Could not restart app ${slug} (check the slug in tls_restart)"
+    fi
+  done
+}
+
+bashio::log.info "TLS export enabled, target files: ${cert_path}, ${key_path}"
+
+while true; do
+  rc=0
+  export_certificate || rc=$?
+
+  case "${rc}" in
+    0)
+      failures=0
+      sleep "${CHECK_INTERVAL}"
+      ;;
+    10)
+      failures=0
+      restart_consumers
+      sleep "${CHECK_INTERVAL}"
+      ;;
+    *)
+      # Raise the error banner once per streak of failures, not every minute
+      if (( failures++ == 5 )); then
+        log-error-with-banner \
+          "TLS export keeps failing, see the app log. Tailscale itself is unaffected."
+      fi
+      sleep "${RETRY_INTERVAL}"
+      ;;
+  esac
+done

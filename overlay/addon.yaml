@@ -1,0 +1,47 @@
+---
+# Your changes on top of upstream's tailscale/config.yaml and translations.
+# scripts/build-addon.py merges this in on every sync. Keys under "options",
+# "schema" and "translations" must not already exist upstream (the build fails
+# loudly if upstream ever adds one with the same name).
+
+config:
+  name: Tailscale (TLS export)
+  description: Zero config VPN, plus export of the tailnet TLS certificate to /ssl
+  # Needed only so tls_restart can restart other apps / Home Assistant Core
+  # after a renewal. Remove this line if you don't use tls_restart.
+  hassio_role: manager
+
+options:
+  tls_export: false
+  tls_cert_file: fullchain.pem
+  tls_key_file: privkey.pem
+  tls_restart: []
+
+schema:
+  tls_export: bool
+  tls_cert_file: "match(^[A-Za-z0-9][A-Za-z0-9._-]*$)"
+  tls_key_file: "match(^[A-Za-z0-9][A-Za-z0-9._-]*$)"
+  tls_restart:
+    - "match(^[a-z0-9_-]+$)"
+
+translations:
+  tls_export:
+    name: Export TLS certificate to /ssl
+    description: >-
+      Copies this node's tailnet certificate (<name>.<tailnet>.ts.net) into the
+      /ssl folder and keeps it renewed, so Home Assistant or the NGINX SSL proxy
+      can use it on your LAN. Requires MagicDNS and HTTPS Certificates to be
+      enabled in the Tailscale admin console. Disabled by default.
+  tls_cert_file:
+    name: Certificate file name
+    description: >-
+      File name of the certificate (full chain) inside /ssl. Default fullchain.pem.
+  tls_key_file:
+    name: Private key file name
+    description: >-
+      File name of the private key inside /ssl. Default privkey.pem.
+  tls_restart:
+    name: Restart after renewal
+    description: >-
+      Apps to restart whenever a new certificate is written, by slug (for example
+      core_nginx_proxy). Use "homeassistant" to restart Home Assistant Core.

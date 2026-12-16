@@ -1,0 +1,9 @@
+#!/command/with-contenv bashio
+# shellcheck shell=bash
+# ==============================================================================
+# Tailscale (TLS export) fork
+# Unlike upstream services, a TLS export failure must never take the app down:
+# just log it and let s6 restart the service.
+# ==============================================================================
+bashio::log.info \
+  "Service ${3:-tls-export} exited with code ${1} (by signal ${2}), s6 will restart it"
