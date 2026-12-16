@@ -1,6 +1,6 @@
 ---
 name: Tailscale (TLS export)
-version: 0.32.0-tls.1
+version: 0.32.1-tls.1
 slug: tailscale
 description: Zero config VPN, plus export of the tailnet TLS certificate to /ssl
 url: https://github.com/jamesgoodhouse/ha-app-tailscale
